@@ -1,7 +1,8 @@
 """分组分配器领域服务：管理实验用户的稳定分组、重新分配、剔除与批次核对。
 
 数据链路位置：分组供给层，消费实验设计层下发的分组策略，为样本量核对与
-曝光日志提供用户分组的权威数据，保证同一用户分组稳定。
+曝光日志提供用户分组的权威数据，保证同一用户分组稳定。有效样本统计统一走
+app.services.sample_stats，与样本量核对共用同一次完整聚合与取数留痕。
 """
 from __future__ import annotations
 
@@ -9,6 +10,12 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.sample_stats import (
+    aggregate_valid_samples,
+    fetch_records_for_batch,
+    member_change_events,
+    record_fetch,
+)
 from app.store import store
 
 
@@ -47,6 +54,8 @@ class VariantAssignService(BaseModuleService):
         entry["status"] = "已剔除"
         entry["pending"] = False
         entry["abnormal"] = True
+        entry["剔除时间"] = datetime.now(timezone.utc).isoformat()
+        entry["剔除原因"] = reason
         ratio_rows = store.rows("sample_ratio")
         exp_code = str(entry.get("实验编码", ""))
         matched = [r for r in ratio_rows if r.get("实验编码") == exp_code and r.get("status") == "待核对"]
@@ -81,15 +90,15 @@ class VariantAssignService(BaseModuleService):
 
     def produce_to_sample_ratio(self, exp_code: str) -> dict[str, Any]:
         """汇总实验实际分组比例并写入样本量核对批次。"""
-        rows = [r for r in store.rows(self.MODULE) if r.get("实验编码") == exp_code and r.get("status") != "已剔除"]
-        if not rows:
+        stats = aggregate_valid_samples(exp_code)
+        if stats["分母"] == 0:
             return {"ok": False, "message": f"实验 {exp_code} 无有效分组数据"}
-        exp_rows = sum(1 for r in rows if r.get("分组名称") == "实验组")
-        actual_ratio = round(exp_rows / len(rows), 4)
+        actual_ratio = stats["实验组占比"]
         ratio_rows = store.rows("sample_ratio")
+        batch_no = f"SR-{exp_code}-{datetime.now(timezone.utc).timestamp():.0f}"
         ratio_rows.append({
             "id": max((int(r.get("id", 0)) for r in ratio_rows), default=0) + 1,
-            "核对批次": f"SR-{exp_code}-{datetime.now(timezone.utc).timestamp():.0f}",
+            "核对批次": batch_no,
             "实验编码": exp_code,
             "计划比例": "0.5000",
             "实际比例": str(actual_ratio),
@@ -98,6 +107,7 @@ class VariantAssignService(BaseModuleService):
             "pending": True,
             "abnormal": False,
         })
+        record_fetch(stats, batch_no, "登记核对批次")
         return {"ok": True, "message": f"已写入核对批次，实际实验组比例 {actual_ratio}"}
 
     def consume_from_exp_design(self, exp_code: str) -> dict[str, Any]:
@@ -139,3 +149,17 @@ class VariantAssignService(BaseModuleService):
             "重新分配": sum(1 for r in rows if r.get("status") == "重新分配"),
             "已剔除": sum(1 for r in rows if r.get("status") == "已剔除"),
         }
+
+    def check_fetch_records(self, batch_no: str) -> dict[str, Any]:
+        """凭核对批次编号查到同一次真实取数，与样本量核对页共享留痕。"""
+        records = fetch_records_for_batch(batch_no)
+        if not records:
+            return {"ok": False, "message": f"核对批次 {batch_no} 暂无取数记录"}
+        return {"ok": True, "核对批次": batch_no, "取数记录": records}
+
+    def member_change_log(self, exp_code: str) -> dict[str, Any]:
+        """列出实验成员的分组变更时间线，剔除或补录发生在何时可直接查询。"""
+        events = member_change_events(exp_code)
+        if not events:
+            return {"ok": False, "message": f"实验 {exp_code} 无分组数据"}
+        return {"ok": True, "实验编码": exp_code, "变更记录": events}
